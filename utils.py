@@ -84,7 +84,7 @@ def get_labels_start_end_time(frame_wise_labels, bg_class=["background"]):
 def levenstein(p, y, norm=False):
     m_row = len(p)    
     n_col = len(y)
-    D = np.zeros([m_row+1, n_col+1], np.float)
+    D = np.zeros([m_row+1, n_col+1], np.float64)
     for i in range(m_row+1):
         D[i, 0] = i
     for i in range(n_col+1):
@@ -183,6 +183,71 @@ def func_eval(label_dir, pred_dir, video_list):
         f1s[s] = f1
  
     return acc, edit, f1s
+
+
+def func_eval_embryo(results, class_names):
+    """
+    Evaluate embryo predictions only on valid frames.
+    results: list of dicts, each with 'pred' (T,), 'label' (T,), 'valid_mask' (T,) - numpy or torch, int class indices.
+    class_names: list of 18 names for edit/f1 (e.g. EMBRYO_CLASS_NAMES).
+    Returns acc, edit, f1s (F1@10, F1@25, F1@50), macro_f1 on valid frames only.
+    macro_f1: average of per-class F1 (frame-level), 0 for classes with no GT positives.
+    """
+    num_classes = len(class_names)
+    overlap = [0.1, 0.25, 0.5]
+    tp, fp, fn = np.zeros(3), np.zeros(3), np.zeros(3)
+    correct = 0
+    total = 0
+    edit = 0
+    # Per-class TP, FP, FN for macro F1 (frame-level)
+    class_tp = np.zeros(num_classes)
+    class_fp = np.zeros(num_classes)
+    class_fn = np.zeros(num_classes)
+
+    for r in results:
+        pred = np.asarray(r['pred']).astype(int)
+        label = np.asarray(r['label']).astype(int)
+        valid = np.asarray(r['valid_mask']).astype(bool)
+        pred_valid = pred[valid]
+        label_valid = label[valid]
+        if len(pred_valid) == 0:
+            continue
+        total += len(pred_valid)
+        correct += (pred_valid == label_valid).sum()
+
+        for c in range(num_classes):
+            class_tp[c] += ((pred_valid == c) & (label_valid == c)).sum()
+            class_fp[c] += ((pred_valid == c) & (label_valid != c)).sum()
+            class_fn[c] += ((pred_valid != c) & (label_valid == c)).sum()
+
+        pred_str = [class_names[i] for i in pred_valid]
+        label_str = [class_names[i] for i in label_valid]
+        edit += edit_score(pred_str, label_str)
+
+        for s in range(len(overlap)):
+            tp1, fp1, fn1 = f_score(pred_str, label_str, overlap[s])
+            tp[s] += tp1
+            fp[s] += fp1
+            fn[s] += fn1
+
+    acc = 100.0 * correct / total if total > 0 else 0.0
+    edit = (1.0 * edit) / len(results) if results else 0.0
+    f1s = np.array([0.0, 0.0, 0.0])
+    for s in range(len(overlap)):
+        precision = tp[s] / float(tp[s] + fp[s]) if (tp[s] + fp[s]) > 0 else 0
+        recall = tp[s] / float(tp[s] + fn[s]) if (tp[s] + fn[s]) > 0 else 0
+        f1 = 2.0 * (precision * recall) / (precision + recall) if (precision + recall) > 0 else 0
+        f1s[s] = np.nan_to_num(f1) * 100
+
+    # Macro F1: average of per-class F1 (frame-level)
+    f1_per_class = np.zeros(num_classes)
+    for c in range(num_classes):
+        denom = 2 * class_tp[c] + class_fp[c] + class_fn[c]
+        if denom > 0:
+            f1_per_class[c] = 2.0 * class_tp[c] / denom
+    macro_f1 = 100.0 * np.mean(f1_per_class)
+
+    return acc, edit, f1s, macro_f1
 
 
 ############# Visualization #################

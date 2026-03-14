@@ -64,6 +64,30 @@ def denormalize(x, scale): #  [-scale, scale] > [0,1]
     return x
 
 ######################################################################################
+# Time-only encoder for embryo Phase 1 (no visual features)
+######################################################################################
+
+
+class TimeEncoder(nn.Module):
+    """Maps time (and optional position) sequence (B, C, T) to backbone features (B, D, T) for decoder conditioning."""
+
+    def __init__(self, input_dim, output_dim, num_layers=3, hidden_dim=64):
+        super(TimeEncoder, self).__init__()
+        self.input_dim = input_dim
+        self.output_dim = output_dim
+        layers = []
+        in_d = input_dim
+        for _ in range(num_layers - 1):
+            layers.append(nn.Conv1d(in_d, hidden_dim, kernel_size=5, padding=2))
+            layers.append(nn.InstanceNorm1d(hidden_dim, track_running_stats=False))
+            layers.append(nn.ReLU(inplace=True))
+            in_d = hidden_dim
+        layers.append(nn.Conv1d(in_d, output_dim, kernel_size=1))
+        self.net = nn.Sequential(*layers)
+
+    def forward(self, x):
+        return self.net(x)
+
 
 class ASDiffusionModel(nn.Module):
     def __init__(self, encoder_params, decoder_params, diffusion_params, num_classes, device):
@@ -373,6 +397,192 @@ class ASDiffusionModel(nn.Module):
             torch.manual_seed(t)
             torch.cuda.manual_seed_all(t)
 
+        return x_return
+
+
+class ASDiffusionModelTimeOnly(nn.Module):
+    """
+    Diffusion action segmentation conditioned only on time (Phase 1 embryo).
+    No video encoder; time_encoder maps (B, time_dim, T) -> (B, D, T); decoder is unchanged.
+    Loss and diffusion apply on valid frames only when valid_mask is provided.
+    """
+
+    def __init__(self, time_encoder_params, decoder_params, diffusion_params, num_classes, device):
+        super(ASDiffusionModelTimeOnly, self).__init__()
+        self.device = device
+        self.num_classes = num_classes
+
+        timesteps = diffusion_params['timesteps']
+        betas = cosine_beta_schedule(timesteps)
+        alphas = 1. - betas
+        alphas_cumprod = torch.cumprod(alphas, dim=0)
+        alphas_cumprod_prev = F.pad(alphas_cumprod[:-1], (1, 0), value=1.)
+        timesteps, = betas.shape
+        self.num_timesteps = int(timesteps)
+        self.sampling_timesteps = diffusion_params['sampling_timesteps']
+        assert self.sampling_timesteps <= timesteps
+        self.ddim_sampling_eta = diffusion_params['ddim_sampling_eta']
+        self.scale = diffusion_params['snr_scale']
+
+        self.register_buffer('betas', betas)
+        self.register_buffer('alphas_cumprod', alphas_cumprod)
+        self.register_buffer('alphas_cumprod_prev', alphas_cumprod_prev)
+        self.register_buffer('sqrt_alphas_cumprod', torch.sqrt(alphas_cumprod))
+        self.register_buffer('sqrt_one_minus_alphas_cumprod', torch.sqrt(1. - alphas_cumprod))
+        self.register_buffer('log_one_minus_alphas_cumprod', torch.log(1. - alphas_cumprod))
+        self.register_buffer('sqrt_recip_alphas_cumprod', torch.sqrt(1. / alphas_cumprod))
+        self.register_buffer('sqrt_recipm1_alphas_cumprod', torch.sqrt(1. / alphas_cumprod - 1))
+        posterior_variance = betas * (1. - alphas_cumprod_prev) / (1. - alphas_cumprod)
+        self.register_buffer('posterior_variance', posterior_variance)
+        self.register_buffer('posterior_log_variance_clipped', torch.log(posterior_variance.clamp(min=1e-20)))
+        self.register_buffer('posterior_mean_coef1', betas * torch.sqrt(alphas_cumprod_prev) / (1. - alphas_cumprod))
+        self.register_buffer('posterior_mean_coef2',
+                             (1. - alphas_cumprod_prev) * torch.sqrt(alphas) / (1. - alphas_cumprod))
+
+        self.detach_decoder = diffusion_params.get('detach_decoder', False)
+        self.cond_types = diffusion_params.get('cond_types', ['full'])
+
+        decoder_params = dict(decoder_params)
+        decoder_params['input_dim'] = time_encoder_params['output_dim']
+        decoder_params['num_classes'] = num_classes
+
+        self.time_encoder = TimeEncoder(
+            time_encoder_params['input_dim'],
+            time_encoder_params['output_dim'],
+            num_layers=time_encoder_params.get('num_layers', 3),
+            hidden_dim=time_encoder_params.get('hidden_dim', 64),
+        )
+        self.decoder = DecoderModel(**decoder_params)
+
+    def predict_noise_from_start(self, x_t, t, x0):
+        return (
+            (extract(self.sqrt_recip_alphas_cumprod, t, x_t.shape) * x_t - x0) /
+            extract(self.sqrt_recipm1_alphas_cumprod, t, x_t.shape)
+        )
+
+    def q_sample(self, x_start, t, noise=None):
+        if noise is None:
+            noise = torch.randn_like(x_start)
+        sqrt_alphas_cumprod_t = extract(self.sqrt_alphas_cumprod, t, x_start.shape)
+        sqrt_one_minus_alphas_cumprod_t = extract(self.sqrt_one_minus_alphas_cumprod, t, x_start.shape)
+        return sqrt_alphas_cumprod_t * x_start + sqrt_one_minus_alphas_cumprod_t * noise
+
+    def model_predictions(self, backbone_feats, x, t):
+        x_m = torch.clamp(x, min=-1 * self.scale, max=self.scale)
+        x_m = denormalize(x_m, self.scale)
+        assert x_m.max() <= 1 and x_m.min() >= 0
+        x_start = self.decoder(backbone_feats, t, x_m.float())
+        x_start = F.softmax(x_start, 1)
+        x_start = normalize(x_start, self.scale)
+        x_start = torch.clamp(x_start, min=-1 * self.scale, max=self.scale)
+        pred_noise = self.predict_noise_from_start(x, t, x_start)
+        return pred_noise, x_start
+
+    def prepare_targets(self, event_gt):
+        assert event_gt.max() <= 1 and event_gt.min() >= 0
+        t = torch.randint(0, self.num_timesteps, (1,), device=self.device).long()
+        noise = torch.randn(size=event_gt.shape, device=self.device)
+        x_start = (event_gt * 2. - 1.) * self.scale
+        x = self.q_sample(x_start=x_start, t=t, noise=noise)
+        x = torch.clamp(x, min=-1 * self.scale, max=self.scale)
+        event_diffused = ((x / self.scale) + 1) / 2.
+        return event_diffused, noise, t
+
+    def forward(self, backbone_feats, t, event_diffused, event_gt=None, boundary_gt=None):
+        if self.detach_decoder:
+            backbone_feats = backbone_feats.detach()
+        cond_type = random.choice(self.cond_types)
+        if cond_type == 'full':
+            event_out = self.decoder(backbone_feats, t, event_diffused.float())
+        elif cond_type == 'zero':
+            event_out = self.decoder(torch.zeros_like(backbone_feats), t, event_diffused.float())
+        else:
+            event_out = self.decoder(backbone_feats, t, event_diffused.float())
+        return event_out
+
+    def _masked_mean(self, loss_per_element, valid_mask):
+        """loss_per_element (B, T), valid_mask (B, T). Return scalar."""
+        if valid_mask is None:
+            return loss_per_element.mean()
+        valid_mask = valid_mask.float()
+        if valid_mask.sum() == 0:
+            return loss_per_element.mean() * 0
+        return (loss_per_element * valid_mask).sum() / valid_mask.sum().clamp(min=1)
+
+    def get_training_loss(self, time_feats, event_gt, boundary_gt, valid_mask,
+                          decoder_ce_criterion, decoder_mse_criterion, decoder_boundary_criterion):
+        backbone_feats = self.time_encoder(time_feats)
+        event_diffused, noise, t = self.prepare_targets(event_gt)
+        event_out = self.forward(backbone_feats, t, event_diffused, event_gt, boundary_gt)
+
+        decoder_boundary = 1 - torch.einsum('bicl,bcjl->bijl',
+                                             F.softmax(event_out[:, None, :, 1:], 2),
+                                             F.softmax(event_out[:, :, None, :-1].detach(), 1)
+                                             ).squeeze(1)
+
+        ce_per_frame = decoder_ce_criterion(
+            event_out.transpose(2, 1).contiguous().view(-1, self.num_classes),
+            torch.argmax(event_gt, dim=1).view(-1).long()
+        )
+        ce_per_frame = ce_per_frame.view(event_gt.shape[0], -1)
+        decoder_ce_loss = self._masked_mean(ce_per_frame, valid_mask)
+
+        mse_per_frame = decoder_mse_criterion(
+            F.log_softmax(event_out[:, :, 1:], dim=1),
+            F.log_softmax(event_out.detach()[:, :, :-1], dim=1)
+        )
+        mse_per_frame = torch.clamp(mse_per_frame, min=0, max=16).mean(1)
+        valid_mse = valid_mask[:, 1:] if valid_mask is not None else None
+        decoder_mse_loss = self._masked_mean(mse_per_frame, valid_mse)
+
+        boundary_per = decoder_boundary_criterion(decoder_boundary, boundary_gt[:, :, 1:])
+        if boundary_per.dim() == 3:
+            boundary_per = boundary_per.squeeze(1)
+        decoder_boundary_loss = self._masked_mean(boundary_per, valid_mask[:, 1:] if valid_mask is not None else None)
+
+        return {
+            'decoder_ce_loss': decoder_ce_loss,
+            'decoder_mse_loss': decoder_mse_loss,
+            'decoder_boundary_loss': decoder_boundary_loss,
+        }
+
+    @torch.no_grad()
+    def ddim_sample(self, time_feats, seed=None):
+        backbone_feats = self.time_encoder(time_feats)
+        if seed is not None:
+            random.seed(seed)
+            torch.manual_seed(seed)
+            torch.cuda.manual_seed_all(seed)
+
+        shape = (time_feats.shape[0], self.num_classes, time_feats.shape[2])
+        total_timesteps, sampling_timesteps, eta = self.num_timesteps, self.sampling_timesteps, self.ddim_sampling_eta
+        times = torch.linspace(-1, total_timesteps - 1, steps=sampling_timesteps + 1)
+        times = list(reversed(times.int().tolist()))
+        time_pairs = list(zip(times[:-1], times[1:]))
+
+        x_time = torch.randn(shape, device=self.device)
+        x_start = None
+        for time, time_next in time_pairs:
+            time_cond = torch.full((1,), time, device=self.device, dtype=torch.long)
+            pred_noise, x_start = self.model_predictions(backbone_feats, x_time, time_cond)
+            x_return = torch.clone(x_start)
+            if time_next < 0:
+                x_time = x_start
+                continue
+            alpha = self.alphas_cumprod[time]
+            alpha_next = self.alphas_cumprod[time_next]
+            sigma = eta * ((1 - alpha / alpha_next) * (1 - alpha_next) / (1 - alpha)).sqrt()
+            c = (1 - alpha_next - sigma ** 2).sqrt()
+            noise = torch.randn_like(x_time)
+            x_time = x_start * alpha_next.sqrt() + c * pred_noise + sigma * noise
+
+        x_return = denormalize(x_return, self.scale)
+        if seed is not None:
+            t = 1000 * Time.time()
+            t = int(t) % 2**16
+            random.seed(t)
+            torch.manual_seed(t)
+            torch.cuda.manual_seed_all(t)
         return x_return
 
 

@@ -4,5 +4,6 @@ datasets/*
 *.sh
 temp_log_dir/*
 result/*
+result_embryo/*
 __pycache__/*
 .ipynb_checkpoints/*
