@@ -5,6 +5,7 @@ and provides time as the only input feature.
 """
 import os
 import json
+import math
 import numpy as np
 import pandas as pd
 import torch
@@ -134,13 +135,23 @@ class EmbryoTimeDataset(Dataset):
     Valid mask and boundary for masked loss.
     """
 
-    def __init__(self, data_dict, num_classes, mode="train", use_position=True):
+    def __init__(self, data_dict, num_classes, mode="train", use_position=True, use_sinusoidal=False):
         assert mode in ("train", "test")
         self.data_dict = data_dict
         self.patient_list = list(data_dict.keys())
         self.num_classes = num_classes
         self.mode = mode
         self.use_position = use_position
+        self.use_sinusoidal = use_sinusoidal
+
+    def _sinusoidal_time_features(self, time_hours, periods=None):
+        if periods is None:
+            periods = [10.0, 20.0, 40.0, 80.0, 160.0]
+        feats = []
+        for p in periods:
+            feats.append(torch.sin(2 * math.pi * time_hours / p))
+            feats.append(torch.cos(2 * math.pi * time_hours / p))
+        return torch.stack(feats, dim=0)  # (2*len(periods), T)
 
     def __len__(self):
         return len(self.patient_list)
@@ -156,12 +167,29 @@ class EmbryoTimeDataset(Dataset):
             time_norm = (time - t_min) / (t_max - t_min)
         else:
             time_norm = torch.zeros_like(time)
+        # Softly scaled absolute time (hours) so the model can learn absolute anchors.
+        time_raw_scaled = time / 150.0
 
-        if self.use_position:
-            pos = torch.linspace(0, 1, T, dtype=torch.float32, device=time.device)
-            time_feat = torch.stack([time_norm, pos], dim=0)  # (2, T)
+        if self.use_sinusoidal:
+            # Replace simple time_norm channel with multi-scale sinusoidal features.
+            fourier = self._sinusoidal_time_features(time)
+            if self.use_position:
+                pos = torch.linspace(0, 1, T, dtype=torch.float32, device=time.device)
+                time_feat = torch.cat(
+                    [fourier, pos.unsqueeze(0), time_raw_scaled.unsqueeze(0)],
+                    dim=0,
+                )  # (2*len(periods)+2, T)
+            else:
+                time_feat = torch.cat(
+                    [fourier, time_raw_scaled.unsqueeze(0)],
+                    dim=0,
+                )  # (2*len(periods)+1, T)
         else:
-            time_feat = time_norm.unsqueeze(0)  # (1, T)
+            if self.use_position:
+                pos = torch.linspace(0, 1, T, dtype=torch.float32, device=time.device)
+                time_feat = torch.stack([time_norm, pos, time_raw_scaled], dim=0)  # (3, T)
+            else:
+                time_feat = torch.stack([time_norm, time_raw_scaled], dim=0)  # (2, T)
 
         boundary = d["boundary"].unsqueeze(0)  # (1, T)
         if boundary.max() > 0:

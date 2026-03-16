@@ -6,11 +6,12 @@ import os
 import json
 import argparse
 import csv
+import math
 import torch
 import torch.nn as nn
 import numpy as np
 from torch import optim
-from torch.optim.lr_scheduler import ReduceLROnPlateau
+from torch.optim.lr_scheduler import ReduceLROnPlateau, LambdaLR
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
@@ -35,6 +36,9 @@ def load_embryo_config(config_path):
         cfg["log_train_results"] = True
     if "set_sampling_seed" not in cfg:
         cfg["set_sampling_seed"] = True
+    # Optional: enable multi-scale sinusoidal time features in EmbryoTimeDataset.
+    if "use_sinusoidal_time" not in cfg:
+        cfg["use_sinusoidal_time"] = False
     return cfg
 
 
@@ -55,16 +59,43 @@ class TrainerEmbryo:
               result_dir, log_freq, log_train_results=True, scheduler_cfg=None):
 
         self.model.to(self.device)
-        optimizer = optim.Adam(self.model.parameters(), lr=learning_rate, weight_decay=weight_decay)
+
+        # Per-group learning rates: allow time encoder to adapt faster than decoder.
+        base_lr = learning_rate
+        time_encoder_lr = scheduler_cfg.get("time_encoder_lr", base_lr) if scheduler_cfg else base_lr
+        decoder_lr = scheduler_cfg.get("decoder_lr", base_lr * 0.5) if scheduler_cfg else base_lr
+
+        optimizer = optim.Adam(
+            [
+                {"params": self.model.time_encoder.parameters(), "lr": time_encoder_lr},
+                {"params": self.model.decoder.parameters(), "lr": decoder_lr},
+            ],
+            weight_decay=weight_decay,
+        )
+
         scheduler = None
-        if scheduler_cfg and scheduler_cfg.get("type") == "ReduceLROnPlateau":
-            scheduler = ReduceLROnPlateau(
-                optimizer,
-                mode=scheduler_cfg.get("mode", "max"),
-                factor=scheduler_cfg.get("factor", 0.5),
-                patience=scheduler_cfg.get("patience", 15),
-                min_lr=scheduler_cfg.get("min_lr", 1e-6),
-            )
+        if scheduler_cfg:
+            sched_type = scheduler_cfg.get("type")
+            if sched_type == "ReduceLROnPlateau":
+                scheduler = ReduceLROnPlateau(
+                    optimizer,
+                    mode=scheduler_cfg.get("mode", "max"),
+                    factor=scheduler_cfg.get("factor", 0.5),
+                    patience=scheduler_cfg.get("patience", 15),
+                    min_lr=scheduler_cfg.get("min_lr", 1e-6),
+                )
+            elif sched_type == "WarmupCosine":
+                warmup_epochs = int(scheduler_cfg.get("warmup_epochs", max(1, num_epochs // 10)))
+                min_lr_ratio = float(scheduler_cfg.get("min_lr_ratio", 0.05))
+
+                def lr_lambda(epoch):
+                    if epoch < warmup_epochs:
+                        return epoch / max(warmup_epochs, 1)
+                    progress = (epoch - warmup_epochs) / max(num_epochs - warmup_epochs, 1)
+                    cosine = 0.5 * (1 + math.cos(math.pi * progress))
+                    return min_lr_ratio + (1 - min_lr_ratio) * cosine
+
+                scheduler = LambdaLR(optimizer, lr_lambda=lr_lambda)
         ce_criterion = nn.CrossEntropyLoss(ignore_index=-100, reduction="none")
         mse_criterion = nn.MSELoss(reduction="none")
         bce_criterion = nn.BCELoss(reduction="none")
@@ -145,6 +176,10 @@ class TrainerEmbryo:
                     state["scheduler"] = scheduler.state_dict()
                 torch.save(state, os.path.join(result_dir, "latest.pt"))
 
+            # Step scheduler once per epoch
+            if scheduler is not None and not isinstance(scheduler, ReduceLROnPlateau):
+                scheduler.step()
+
             if epoch % log_freq == 0:
                 if result_dir:
                     torch.save(self.model.state_dict(), os.path.join(result_dir, f"epoch-{epoch}.model"))
@@ -157,7 +192,7 @@ class TrainerEmbryo:
                         logger.add_scalar(f"Val-{k}", v, epoch)
                     np.save(os.path.join(result_dir, f"val_results_epoch{epoch}.npy"), val_results)
                     # Save best checkpoint by Val-Acc (so you can use it after overfitting)
-                    if val_results["Acc"] > best_val_acc:
+                if val_results["Acc"] > best_val_acc:
                         best_val_acc = val_results["Acc"]
                         torch.save(self.model.state_dict(), os.path.join(result_dir, "best.model"))
                         state = {
@@ -171,8 +206,9 @@ class TrainerEmbryo:
                             state["scheduler"] = scheduler.state_dict()
                         torch.save(state, os.path.join(result_dir, "best.pt"))
                         print(f"Epoch {epoch} - New best Val-Acc {best_val_acc:.2f} (saved best.pt / best.model)")
-                    if scheduler is not None:
-                        scheduler.step(val_results["Acc"])
+                if scheduler is not None and isinstance(scheduler, ReduceLROnPlateau):
+                    scheduler.step(val_results["Acc"])
+                    if result_dir:
                         current_lr = optimizer.param_groups[0]["lr"]
                         logger.add_scalar("LR", current_lr, epoch)
                         print(f"Epoch {epoch} - LR {current_lr:.2e}")
@@ -247,12 +283,32 @@ def main():
     val_data = get_embryo_data_dict(monotone_dir, val_patients)
     print(f"Train patients: {len(train_data)}, Val patients: {len(val_data)}")
 
+    use_position = True
+    use_sinusoidal = cfg.get("use_sinusoidal_time", False)
+
     train_dataset = EmbryoTimeDataset(
-        train_data, NUM_EMBRYO_CLASSES, mode="train", use_position=True
+        train_data,
+        NUM_EMBRYO_CLASSES,
+        mode="train",
+        use_position=use_position,
+        use_sinusoidal=use_sinusoidal,
     )
     val_dataset = EmbryoTimeDataset(
-        val_data, NUM_EMBRYO_CLASSES, mode="test", use_position=True
+        val_data,
+        NUM_EMBRYO_CLASSES,
+        mode="test",
+        use_position=use_position,
+        use_sinusoidal=use_sinusoidal,
     )
+
+    # Ensure time_encoder input_dim matches constructed time_feat channels.
+    if use_sinusoidal:
+        periods = [10.0, 20.0, 40.0, 80.0, 160.0]
+        fourier_dim = 2 * len(periods)
+        time_feat_dim = fourier_dim + (1 if use_position else 0) + 1  # +pos, +time_raw_scaled
+    else:
+        time_feat_dim = (2 if use_position else 1) + 1  # time_norm, [pos], time_raw_scaled
+    cfg["time_encoder_params"]["input_dim"] = time_feat_dim
 
     trainer = TrainerEmbryo(
         cfg["time_encoder_params"],
